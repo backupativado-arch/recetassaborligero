@@ -376,6 +376,13 @@ app.post('/admin/status', async (req, res) => {
   await pool.query("UPDATE members SET status=$2, note=CASE WHEN $2='blocked' THEN 'bloqueado no painel' ELSE NULL END, granted_at=CASE WHEN $2='active' THEN now() ELSE granted_at END, updated_at=now() WHERE email=$1", [email, status]);
   res.redirect('/admin');
 });
+app.post('/admin/data-compra', async (req, res) => {
+  const email = normEmail(req.body.email);
+  const d = toDate(req.body.purchased_at);
+  if (!isEmail(email) || !d) return res.status(400).send('dados inválidos');
+  const r = await pool.query('UPDATE members SET purchased_at=$2, updated_at=now() WHERE email=$1', [email, d]);
+  res.status(r.rowCount ? 200 : 404).send(r.rowCount ? 'ok' : 'não encontrado');
+});
 app.post('/admin/remover', async (req, res) => {
   const email = normEmail(req.body.email);
   await pool.query('DELETE FROM members WHERE email=$1', [email]);
