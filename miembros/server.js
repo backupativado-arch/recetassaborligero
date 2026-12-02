@@ -51,10 +51,21 @@ async function migrate() {
       payload     JSONB,
       received_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    ALTER TABLE members ADD COLUMN IF NOT EXISTS purchased_at TIMESTAMPTZ;
+    ALTER TABLE members ADD COLUMN IF NOT EXISTS granted_at TIMESTAMPTZ;
+    UPDATE members SET granted_at = created_at WHERE granted_at IS NULL;
   `);
 }
 
 // ---------- utilidades ----------
+function toDate(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number' || /^\d+$/.test(String(v))) {
+    const n = Number(v); const d = new Date(n < 1e12 ? n * 1000 : n);
+    return isNaN(d) ? null : d;
+  }
+  const d = new Date(v); return isNaN(d) ? null : d;
+}
 const normEmail = e => String(e || '').trim().toLowerCase();
 const isEmail = e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -116,7 +127,7 @@ app.use((req, res, next) => {
 });
 
 // Webhook precisa do corpo cru para validar a assinatura
-app.post('/webhooks/3b', express.raw({ type: '*/*', limit: '1mb' }), async (req, res) => {
+app.post('/webhooks/3b', express.raw({ type: () => true, limit: '1mb' }), async (req, res) => {
   const raw = req.body instanceof Buffer ? req.body.toString('utf8') : '';
   const sigHeader = String(req.headers['x-3b-signature'] || '');
   const parts = Object.fromEntries(sigHeader.split(',').map(p => p.trim().split('=')).filter(x => x.length === 2));
@@ -152,12 +163,14 @@ app.post('/webhooks/3b', express.raw({ type: '*/*', limit: '1mb' }), async (req,
       result = 'outro produto (ignorado)';
     } else if (type === 'payment_intent.succeeded' && order.status === 'paid' && isEmail(email)) {
       await pool.query(`
-        INSERT INTO members (email, name, status, source, order_id, product_name)
-        VALUES ($1,$2,'active','3b',$3,$4)
+        INSERT INTO members (email, name, status, source, order_id, product_name, purchased_at, granted_at)
+        VALUES ($1,$2,'active','3b',$3,$4,$5,now())
         ON CONFLICT (email) DO UPDATE SET status='active', source='3b',
           name=COALESCE(EXCLUDED.name, members.name), order_id=EXCLUDED.order_id,
-          product_name=EXCLUDED.product_name, note=NULL, updated_at=now()`,
-        [email, (order.buyer && order.buyer.name) || null, order.id || null, order.product_name || null]);
+          product_name=EXCLUDED.product_name, purchased_at=EXCLUDED.purchased_at,
+          granted_at=now(), note=NULL, updated_at=now()`,
+        [email, (order.buyer && order.buyer.name) || null, order.id || null, order.product_name || null,
+         toDate(order.created_at) || toDate(evt.created) || new Date()]);
       result = 'acesso liberado';
     } else if ((type === 'charge.refunded' || type === 'charge.dispute.created') && isEmail(email)) {
       const reason = type === 'charge.refunded' ? 'reembolso' : 'contestação';
@@ -268,7 +281,7 @@ input,select{height:42px;border:1.5px solid #D9CCBE;border-radius:10px;padding:0
 input[name=email]{flex:2 1 220px}input[name=name]{flex:1 1 160px}input[name=q]{flex:1 1 240px}
 .btn{height:42px;border:0;border-radius:10px;padding:0 16px;font:inherit;font-weight:600;cursor:pointer;background:#B20404;color:#fff}
 .btn.s{background:#fff;color:#351714;border:1.5px solid #351714}.btn.sm{height:34px;padding:0 12px;font-size:13px}
-.tbl{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:460px}
+.tbl{overflow-x:auto}table{width:100%;border-collapse:collapse;min-width:640px}
 th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #EFE6DC;vertical-align:middle}th{font-size:12px;color:#6B4A45;text-transform:uppercase;letter-spacing:.5px}
 .pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
 .on{background:#E3F4E1;color:#1E6B25}.off{background:#FBE3E3;color:#8A0A0A}
@@ -305,13 +318,15 @@ app.get('/admin', async (req, res) => {
   const where = [], args = [];
   if (q) { args.push('%' + q + '%'); where.push(`(email ILIKE $${args.length} OR COALESCE(name,'') ILIKE $${args.length})`); }
   if (filtro) { args.push(filtro); where.push(`status=$${args.length}`); }
-  const list = await pool.query(`SELECT * FROM members ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY created_at DESC LIMIT 500`, args);
+  const list = await pool.query(`SELECT * FROM members ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY COALESCE(granted_at, created_at) DESC LIMIT 500`, args);
   const evs = await pool.query('SELECT id,type,email,result,received_at FROM webhook_events ORDER BY received_at DESC LIMIT 25');
   const host = `${req.protocol}://${req.get('host')}`;
   const flash = req.query.err ? `<div class="flash e">${esc(req.query.err)}</div>` : '';
   const rows = list.rows.map(m => `<tr>
     <td><b>${esc(m.email)}</b>${m.name ? `<div class="muted">${esc(m.name)}</div>` : ''}</td>
     <td><span class="pill ${m.status === 'active' ? 'on' : 'off'}">${m.status === 'active' ? 'Com acesso' : 'Bloqueado'}</span>${m.note ? `<div class="muted">${esc(m.note)}</div>` : ''}</td>
+    <td>${fmt(m.purchased_at)}</td>
+    <td>${fmt(m.granted_at)}</td>
     <td style="white-space:nowrap">
       <form class="inline" method="post" action="/admin/status"><input type="hidden" name="email" value="${esc(m.email)}"><input type="hidden" name="status" value="${m.status === 'active' ? 'blocked' : 'active'}"><button class="btn s sm">${m.status === 'active' ? 'Bloquear' : 'Liberar'}</button></form>
       <form class="inline" method="post" action="/admin/remover" onsubmit="return confirm('Remover este e-mail da lista?')"><input type="hidden" name="email" value="${esc(m.email)}"><button class="btn s sm">Remover</button></form>
@@ -327,8 +342,8 @@ app.get('/admin', async (req, res) => {
         <select name="status" aria-label="Filtrar status"><option value="">Todos</option><option value="active" ${filtro === 'active' ? 'selected' : ''}>Com acesso</option><option value="blocked" ${filtro === 'blocked' ? 'selected' : ''}>Bloqueados</option></select>
         <button class="btn s">Filtrar</button>
       </form>
-      <div class="tbl"><table><thead><tr><th>E-mail</th><th>Status</th><th>Ações</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="3" class="muted">Nenhum e-mail ainda.</td></tr>'}</tbody></table></div>
+      <div class="tbl"><table><thead><tr><th>E-mail</th><th>Status</th><th>Compra</th><th>Liberação</th><th>Ações</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="5" class="muted">Nenhum e-mail ainda.</td></tr>'}</tbody></table></div>
     </div>
     <div class="box"><h2>Liberar acesso manualmente</h2>
       <form class="row" method="post" action="/admin/adicionar">
@@ -350,15 +365,15 @@ app.get('/admin', async (req, res) => {
 app.post('/admin/adicionar', async (req, res) => {
   const email = normEmail(req.body.email);
   if (!isEmail(email)) return res.redirect('/admin?err=' + encodeURIComponent('E-mail inválido.'));
-  await pool.query(`INSERT INTO members (email, name, status, source) VALUES ($1,$2,'active','manual')
-    ON CONFLICT (email) DO UPDATE SET status='active', name=COALESCE(EXCLUDED.name, members.name), note=NULL, updated_at=now()`,
+  await pool.query(`INSERT INTO members (email, name, status, source, granted_at) VALUES ($1,$2,'active','manual',now())
+    ON CONFLICT (email) DO UPDATE SET status='active', name=COALESCE(EXCLUDED.name, members.name), granted_at=now(), note=NULL, updated_at=now()`,
     [email, String(req.body.name || '').trim() || null]);
   res.redirect('/admin');
 });
 app.post('/admin/status', async (req, res) => {
   const email = normEmail(req.body.email);
   const status = req.body.status === 'blocked' ? 'blocked' : 'active';
-  await pool.query("UPDATE members SET status=$2, note=CASE WHEN $2='blocked' THEN 'bloqueado no painel' ELSE NULL END, updated_at=now() WHERE email=$1", [email, status]);
+  await pool.query("UPDATE members SET status=$2, note=CASE WHEN $2='blocked' THEN 'bloqueado no painel' ELSE NULL END, granted_at=CASE WHEN $2='active' THEN now() ELSE granted_at END, updated_at=now() WHERE email=$1", [email, status]);
   res.redirect('/admin');
 });
 app.post('/admin/remover', async (req, res) => {
